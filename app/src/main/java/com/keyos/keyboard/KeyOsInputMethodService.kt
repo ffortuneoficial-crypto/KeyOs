@@ -8,6 +8,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -42,6 +43,8 @@ class KeyOsInputMethodService : InputMethodService() {
     private var shifted = false
     private var symbols = false
     private var emojiMode = false
+    private var cursorGestureStartX = 0f
+    private var cursorGestureActive = false
     private var spellCheckerSession: SpellCheckerSession? = null
 
     private val spellCheckerListener = object : SpellCheckerSessionListener {
@@ -96,14 +99,15 @@ class KeyOsInputMethodService : InputMethodService() {
         keyboardRoot.addView(suggestionsRow, LinearLayout.LayoutParams(-1, dp(37)).apply {
             bottomMargin = dp(5)
         })
-        showSuggestions(listOf(" ", " ", " "))
+        showSuggestions(listOf("Copiar", "Cortar", "Pegar"))
+        addEditToolbar()
 
         renderKeyboard()
         return keyboardRoot
     }
 
     private fun renderKeyboard() {
-        while (keyboardRoot.childCount > 2) keyboardRoot.removeViewAt(2)
+        while (keyboardRoot.childCount > 3) keyboardRoot.removeViewAt(3)
         letterKeys.clear()
 
         if (emojiMode) {
@@ -167,6 +171,9 @@ class KeyOsInputMethodService : InputMethodService() {
                     isClickable = true
                     isFocusable = true
                     setOnClickListener { handleKey(key) }
+                    if (key == "⌫") {
+                        setOnLongClickListener { deleteWordBeforeCursor(); true }
+                    }
                     layoutParams = LinearLayout.LayoutParams(0, dp(if (index == 3) 48 else 49), weight).apply {
                         setMargins(dp(2), dp(3), dp(2), dp(3))
                     }
@@ -244,10 +251,87 @@ class KeyOsInputMethodService : InputMethodService() {
         }
     }
 
+    private fun addEditToolbar() {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        listOf(
+            Triple("↶", "Deshacer (próximamente)", { }),
+            Triple("▣", "Seleccionar todo", { selectAllText() }),
+            Triple("Copiar", "Copiar selección", { copySelection(false) }),
+            Triple("Cortar", "Cortar selección", { copySelection(true) }),
+            Triple("Pegar", "Pegar portapapeles", { pasteClipboard() })
+        ).forEach { (label, description, action) ->
+            val v = TextView(this).apply {
+                text = label
+                textSize = if (label.length > 2) 11f else 17f
+                gravity = Gravity.CENTER
+                setTextColor(if (label == "Pegar") Color.WHITE else muted)
+                background = rounded(if (label == "Pegar") accent else keyAlt, 9)
+                contentDescription = description
+                setOnClickListener { action() }
+                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                    setMargins(dp(2), dp(2), dp(2), dp(4))
+                }
+            }
+            row.addView(v)
+        }
+        keyboardRoot.addView(row, LinearLayout.LayoutParams(-1, dp(39)))
+    }
+
+    private fun copySelection(cut: Boolean) {
+        val connection = currentInputConnection ?: return
+        val selected = connection.getSelectedText(0)
+        if (selected.isNullOrEmpty()) {
+            android.widget.Toast.makeText(this, "Selecciona texto primero", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("KeyOs", selected))
+        if (cut) connection.commitText("", 1)
+    }
+
+    private fun selectAllText() {
+        val connection = currentInputConnection ?: return
+        val success = connection.performContextMenuAction(android.R.id.selectAll)
+        if (!success) android.widget.Toast.makeText(this, "Esta aplicación no permite seleccionar todo desde el teclado", android.widget.Toast.LENGTH_SHORT).show()
+    }
+
     private fun pasteClipboard() {
+        val connection = currentInputConnection ?: return
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val text = if (clipboard.hasPrimaryClip()) clipboard.primaryClip?.getItemAt(0)?.coerceToText(this) else null
-        if (!text.isNullOrBlank()) currentInputConnection?.commitText(text, 1)
+        if (!text.isNullOrEmpty()) connection.commitText(text, 1)
+    }
+
+    private fun deleteBackward() {
+        val connection = currentInputConnection ?: return
+        val selected = connection.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            connection.commitText("", 1)
+            return
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 24) {
+            connection.deleteSurroundingTextInCodePoints(1, 0)
+        } else {
+            connection.deleteSurroundingText(1, 0)
+        }
+    }
+
+    private fun deleteWordBeforeCursor() {
+        val connection = currentInputConnection ?: return
+        val selected = connection.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            connection.commitText("", 1)
+            return
+        }
+        val before = connection.getTextBeforeCursor(100, 0)?.toString().orEmpty()
+        if (before.isEmpty()) return
+        val trailing = before.takeLastWhile { it.isWhitespace() }
+        val word = before.dropLast(trailing.length).takeLastWhile { it.isLetterOrDigit() || it == '_' }
+        val count = trailing.length + word.length
+        if (count > 0) connection.deleteSurroundingText(count, 0) else deleteBackward()
     }
 
     private fun handleSwipeTouch(startKey: String, event: MotionEvent): Boolean {
@@ -258,28 +342,32 @@ class KeyOsInputMethodService : InputMethodService() {
                 swipeStartX = event.rawX
                 swipeStartY = event.rawY
                 isSwipe = false
-                return false
+                return true
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!isSwipe && hypot(event.rawX - swipeStartX, event.rawY - swipeStartY) > dp(12).toFloat()) isSwipe = true
-                if (isSwipe) {
-                    nearestLetter(event.rawX, event.rawY)?.let(::appendSwipeLetter)
-                    return true
-                }
+                if (isSwipe) nearestLetter(event.rawX, event.rawY)?.let(::appendSwipeLetter)
+                return true
             }
             MotionEvent.ACTION_UP -> {
                 if (isSwipe) {
                     nearestLetter(event.rawX, event.rawY)?.let(::appendSwipeLetter)
                     val word = swipePath.toString()
                     if (word.length >= 2) commitSwipedWord(word)
-                    isSwipe = false
-                    return true
+                } else {
+                    handleKey(startKey)
                 }
                 isSwipe = false
+                swipePath.clear()
+                return true
             }
-            MotionEvent.ACTION_CANCEL -> { isSwipe = false; swipePath.clear() }
+            MotionEvent.ACTION_CANCEL -> {
+                isSwipe = false
+                swipePath.clear()
+                return true
+            }
         }
-        return false
+        return true
     }
 
     private fun nearestLetter(x: Float, y: Float): String? {
@@ -314,7 +402,7 @@ class KeyOsInputMethodService : InputMethodService() {
     private fun handleKey(key: String) {
         val connection = currentInputConnection ?: return
         when (key) {
-            "⌫" -> connection.deleteSurroundingText(1, 0)
+            "⌫" -> deleteBackward()
             "↵" -> {
                 val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
                 if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) connection.performEditorAction(action)
