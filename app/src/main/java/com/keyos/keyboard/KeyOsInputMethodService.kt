@@ -185,7 +185,7 @@ class KeyOsInputMethodService : InputMethodService() {
             return
         }
         try {
-            session.getSuggestions(TextInfo(word), 5, true)
+            session.getSuggestions(arrayOf(TextInfo(word)), 5, true)
         } catch (_: Exception) {
             connection.commitText(word, 1)
             connection.commitText(" ", 1)
