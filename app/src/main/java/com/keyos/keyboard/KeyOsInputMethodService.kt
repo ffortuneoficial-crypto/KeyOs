@@ -257,8 +257,8 @@ class KeyOsInputMethodService : InputMethodService() {
             gravity = Gravity.CENTER
         }
         listOf(
-            Triple("↶", "Deshacer (próximamente)", { }),
-            Triple("▣", "Seleccionar todo", { selectAllText() }),
+            Triple("Selec.", "Iniciar selección", { startTextSelection() }),
+            Triple("Todo", "Seleccionar todo", { selectAllText() }),
             Triple("Copiar", "Copiar selección", { copySelection(false) }),
             Triple("Cortar", "Cortar selección", { copySelection(true) }),
             Triple("Pegar", "Pegar portapapeles", { pasteClipboard() })
@@ -290,6 +290,12 @@ class KeyOsInputMethodService : InputMethodService() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("KeyOs", selected))
         if (cut) connection.commitText("", 1)
+    }
+
+    private fun startTextSelection() {
+        val connection = currentInputConnection ?: return
+        val success = connection.performContextMenuAction(android.R.id.startSelectingText)
+        if (!success) android.widget.Toast.makeText(this, "Mantén pulsado el texto para iniciar la selección", android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private fun selectAllText() {
