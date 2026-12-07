@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
@@ -20,6 +23,9 @@ import android.view.textservice.TextInfo
 import android.view.textservice.TextServicesManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.google.mlkit.vision.digitalink.*
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
 import java.util.Locale
 import kotlin.math.hypot
 
@@ -43,6 +49,12 @@ class KeyOsInputMethodService : InputMethodService() {
     private var shifted = false
     private var symbols = false
     private var emojiMode = false
+    private var handwritingMode = false
+    private var inkRecognizer: DigitalInkRecognizer? = null
+    private var inkModel: DigitalInkRecognitionModel? = null
+    private var handwritingPad: HandwritingPadView? = null
+    private var recognitionSequence = 0
+    private var composingHandwriting = ""
     private var cursorGestureStartX = 0f
     private var cursorGestureActive = false
     private var spellCheckerSession: SpellCheckerSession? = null
@@ -87,6 +99,7 @@ class KeyOsInputMethodService : InputMethodService() {
             renderKeyboard()
         }
         addTool(top, "⇧", "Mayúsculas") { shifted = !shifted; renderKeyboard() }
+        addTool(top, "✍", "Escritura a mano") { handwritingMode = !handwritingMode; emojiMode = false; renderKeyboard() }
         addTool(top, "⋯", "Más") { showSuggestions(listOf("KeyOs", "Español", "Listo")) }
         keyboardRoot.addView(top, LinearLayout.LayoutParams(-1, dp(39)))
 
@@ -110,6 +123,10 @@ class KeyOsInputMethodService : InputMethodService() {
         while (keyboardRoot.childCount > 3) keyboardRoot.removeViewAt(3)
         letterKeys.clear()
 
+        if (handwritingMode) {
+            addHandwritingPanel()
+            return
+        }
         if (emojiMode) {
             addEmojiPanel()
             return
@@ -185,6 +202,179 @@ class KeyOsInputMethodService : InputMethodService() {
                 row.addView(view)
             }
             keyboardRoot.addView(row, LinearLayout.LayoutParams(-1, dp(if (index == 3) 54 else 55)))
+        }
+    }
+
+
+    private fun ensureInkRecognizer() {
+        if (inkRecognizer != null || inkModel != null) return
+        try {
+            val identifier = DigitalInkRecognitionModelIdentifier.fromLanguageTag("es")
+            if (identifier == null) { showSuggestions(listOf("Modelo español no disponible")); return }
+            val model = DigitalInkRecognitionModel.builder(identifier).build()
+            inkModel = model
+            val manager = RemoteModelManager.getInstance()
+            manager.isModelDownloaded(model).addOnSuccessListener { downloaded ->
+                if (downloaded) createInkRecognizer(model)
+                else {
+                    showSuggestions(listOf("Descargando modelo español…"))
+                    manager.download(model, DownloadConditions.Builder().build())
+                        .addOnSuccessListener { createInkRecognizer(model) }
+                        .addOnFailureListener { showSuggestions(listOf("No se pudo descargar el modelo")) }
+                }
+            }.addOnFailureListener { showSuggestions(listOf("Error preparando escritura")) }
+        } catch (_: Exception) { showSuggestions(listOf("Reconocimiento no disponible")) }
+    }
+
+    private fun createInkRecognizer(model: DigitalInkRecognitionModel) {
+        inkRecognizer?.close()
+        inkRecognizer = DigitalInkRecognition.getClient(DigitalInkRecognizerOptions.builder(model).build())
+        showSuggestions(listOf("Escribe con tu dedo"))
+    }
+
+    private fun addHandwritingPanel() {
+        ensureInkRecognizer()
+        val heading = TextView(this).apply {
+            text = "Escribe aquí con tu dedo"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(muted)
+        }
+        keyboardRoot.addView(heading, LinearLayout.LayoutParams(-1, dp(27)))
+        val pad = HandwritingPadView(this)
+        handwritingPad = pad
+        keyboardRoot.addView(pad, LinearLayout.LayoutParams(-1, dp(142)).apply { bottomMargin = dp(5) })
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        addPadButton(controls, "Espacio") {
+            currentInputConnection?.finishComposingText()
+            currentInputConnection?.commitText(" ", 1)
+            composingHandwriting = ""
+            pad.clear()
+            showSuggestions(listOf("Sigue escribiendo"))
+        }
+        addPadButton(controls, "⌫") {
+            if (composingHandwriting.isNotEmpty()) {
+                currentInputConnection?.commitText("", 1)
+                composingHandwriting = ""
+            } else currentInputConnection?.deleteSurroundingText(1, 0)
+            pad.clear()
+        }
+        addPadButton(controls, "Limpiar") {
+            currentInputConnection?.commitText("", 1)
+            composingHandwriting = ""
+            pad.clear()
+        }
+        addPadButton(controls, "ABC") {
+            currentInputConnection?.finishComposingText()
+            composingHandwriting = ""
+            handwritingMode = false
+            renderKeyboard()
+        }
+        keyboardRoot.addView(controls, LinearLayout.LayoutParams(-1, dp(42)))
+    }
+
+    private fun addPadButton(row: LinearLayout, label: String, action: () -> Unit) {
+        val button = TextView(this).apply {
+            text = label
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(if (label == "ABC") Color.WHITE else ink)
+            background = rounded(if (label == "ABC") accent else keyAlt, 9)
+            setOnClickListener { action() }
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { setMargins(dp(2), dp(1), dp(2), dp(1)) }
+        }
+        row.addView(button)
+    }
+
+    private fun recognizeHandwriting(inkData: Ink, width: Float, height: Float) {
+        val recognizer = inkRecognizer
+        if (recognizer == null) { showSuggestions(listOf("Preparando modelo español…")); return }
+        val request = ++recognitionSequence
+        val context = RecognitionContext.builder().setWritingArea(WritingArea(width, height)).build()
+        recognizer.recognize(inkData, context)
+            .addOnSuccessListener { result ->
+                if (request != recognitionSequence) return@addOnSuccessListener
+                val recognized = result.candidates.firstOrNull()?.text.orEmpty()
+                if (recognized.isNotBlank()) {
+                    composingHandwriting = recognized
+                    currentInputConnection?.setComposingText(recognized, 1)
+                    showSuggestions(listOf(recognized, "✓", "Borrar"))
+                }
+            }
+            .addOnFailureListener {
+                if (request == recognitionSequence) showSuggestions(listOf("No se reconoció; intenta de nuevo"))
+            }
+    }
+
+    private inner class HandwritingPadView(context: Context) : View(context) {
+        private val strokes = mutableListOf<Path>()
+        private var inkBuilder = Ink.builder()
+        private var strokeBuilder: Ink.Stroke.Builder? = null
+        private val drawing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accent
+            style = Paint.Style.STROKE
+            strokeWidth = dp(3).toFloat()
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private var currentPath: Path? = null
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            canvas.drawColor(panel)
+            strokes.forEach { canvas.drawPath(it, drawing) }
+            currentPath?.let { canvas.drawPath(it, drawing) }
+            val guide = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(65, 70, 80); strokeWidth = dp(1).toFloat() }
+            canvas.drawLine(dp(12).toFloat(), height - dp(20).toFloat(), width - dp(12).toFloat(), height - dp(20).toFloat(), guide)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val x = event.x
+            val y = event.y
+            val time = System.currentTimeMillis()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    strokeBuilder = Ink.Stroke.builder()
+                    strokeBuilder?.addPoint(Ink.Point.create(x, y, time))
+                    currentPath = Path().apply { moveTo(x, y) }
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    strokeBuilder?.addPoint(Ink.Point.create(x, y, time))
+                    currentPath?.lineTo(x, y)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    strokeBuilder?.addPoint(Ink.Point.create(x, y, time))
+                    strokeBuilder?.let { builder ->
+                        inkBuilder.addStroke(builder.build())
+                        currentPath?.let { strokes.add(it) }
+                    }
+                    strokeBuilder = null
+                    currentPath = null
+                    invalidate()
+                    recognizeHandwriting(inkBuilder.build(), width.toFloat(), height.toFloat())
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    strokeBuilder = null
+                    currentPath = null
+                    invalidate()
+                    return true
+                }
+            }
+            return true
+        }
+
+        fun clear() {
+            strokes.clear()
+            inkBuilder = Ink.builder()
+            strokeBuilder = null
+            currentPath = null
+            recognitionSequence++
+            invalidate()
         }
     }
 
@@ -433,6 +623,8 @@ class KeyOsInputMethodService : InputMethodService() {
     override fun onDestroy() {
         spellCheckerSession?.close()
         spellCheckerSession = null
+        inkRecognizer?.close()
+        inkRecognizer = null
         super.onDestroy()
     }
 }
