@@ -1,5 +1,8 @@
 package com.keyos.keyboard
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -14,101 +17,237 @@ import android.view.textservice.SpellCheckerSession.SpellCheckerSessionListener
 import android.view.textservice.SuggestionsInfo
 import android.view.textservice.TextInfo
 import android.view.textservice.TextServicesManager
-import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.TextView
 import java.util.Locale
 import kotlin.math.hypot
 
 class KeyOsInputMethodService : InputMethodService() {
-    private val rows = listOf(
-        listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
-        listOf("a", "s", "d", "f", "g", "h", "j", "k", "l"),
-        listOf("⇧", "z", "x", "c", "v", "b", "n", "m", "⌫"),
-        listOf("?123", ",", "☺", "ES", "Espacio", ".", "↵")
-    )
+    private val bg = Color.rgb(17, 19, 23)
+    private val panel = Color.rgb(27, 30, 36)
+    private val keyColor = Color.rgb(55, 59, 68)
+    private val keyAlt = Color.rgb(39, 43, 51)
+    private val accent = Color.rgb(255, 126, 54)
+    private val ink = Color.rgb(246, 247, 249)
+    private val muted = Color.rgb(160, 166, 177)
 
-    private val letterKeys = mutableListOf<Pair<String, Button>>()
+    private lateinit var keyboardRoot: LinearLayout
+    private lateinit var suggestionsRow: LinearLayout
+    private val letterKeys = mutableListOf<Pair<String, TextView>>()
     private val swipePath = StringBuilder()
     private var swipeStartX = 0f
     private var swipeStartY = 0f
     private var isSwipe = false
     private var pendingSwipeWord = ""
+    private var shifted = false
+    private var symbols = false
+    private var emojiMode = false
     private var spellCheckerSession: SpellCheckerSession? = null
 
     private val spellCheckerListener = object : SpellCheckerSessionListener {
         override fun onGetSuggestions(results: Array<out SuggestionsInfo>?) {
             val rawWord = pendingSwipeWord
-            val suggestion = results
-                ?.firstOrNull()
-                ?.let { info ->
-                    if (info.suggestionsCount > 0) info.getSuggestionAt(0) else null
-                }
-                ?.takeIf { it.isNotBlank() }
-
+            val suggestion = results?.firstOrNull()?.let { info ->
+                if (info.suggestionsCount > 0) info.getSuggestionAt(0) else null
+            }?.takeIf { it.isNotBlank() }
             currentInputConnection?.commitText(suggestion ?: rawWord, 1)
             currentInputConnection?.commitText(" ", 1)
             pendingSwipeWord = ""
         }
-
         override fun onGetSentenceSuggestions(results: Array<out SentenceSuggestionsInfo>?) = Unit
     }
 
     override fun onCreate() {
         super.onCreate()
-        val textServices = getSystemService(TextServicesManager::class.java)
-        spellCheckerSession = textServices?.newSpellCheckerSession(
-            null,
-            Locale("es", "CO"),
-            spellCheckerListener,
-            true
+        val manager = getSystemService(TextServicesManager::class.java)
+        spellCheckerSession = manager?.newSpellCheckerSession(
+            null, Locale("es", "CO"), spellCheckerListener, true
         )
     }
 
     override fun onCreateInputView(): View {
         letterKeys.clear()
-        val keyboard = LinearLayout(this).apply {
+        keyboardRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(4, 8, 4, 8)
-            setBackgroundColor(Color.rgb(18, 19, 23))
+            setPadding(dp(7), dp(8), dp(7), dp(9))
+            background = rounded(bg, 22)
         }
 
-        rows.forEach { keys ->
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(3), 0, dp(3), dp(3))
+        }
+        addTool(top, "▦", "Portapapeles") { pasteClipboard() }
+        addTool(top, "☺", "Emojis") {
+            emojiMode = !emojiMode
+            renderKeyboard()
+        }
+        addTool(top, "⇧", "Mayúsculas") { shifted = !shifted; renderKeyboard() }
+        addTool(top, "⋯", "Más") { showSuggestions(listOf("KeyOs", "Español", "Listo")) }
+        keyboardRoot.addView(top, LinearLayout.LayoutParams(-1, dp(39)))
+
+        suggestionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = rounded(panel, 13)
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        keyboardRoot.addView(suggestionsRow, LinearLayout.LayoutParams(-1, dp(37)).apply {
+            bottomMargin = dp(5)
+        })
+        showSuggestions(listOf(" ", " ", " "))
+
+        renderKeyboard()
+        return keyboardRoot
+    }
+
+    private fun renderKeyboard() {
+        while (keyboardRoot.childCount > 2) keyboardRoot.removeViewAt(2)
+        letterKeys.clear()
+
+        if (emojiMode) {
+            addEmojiPanel()
+            return
+        }
+
+        val rows = if (symbols) {
+            listOf(
+                listOf("1","2","3","4","5","6","7","8","9","0"),
+                listOf("@","#","$","%","&","-","+","(",")","/"),
+                listOf("=<?>","*","\u0022","' ",":",";","!","?","⌫"),
+                listOf("ABC",",","☺","Espacio",".","↵")
+            )
+        } else {
+            listOf(
+                listOf("q","w","e","r","t","y","u","i","o","p"),
+                listOf("a","s","d","f","g","h","j","k","l","ñ"),
+                listOf("⇧","z","x","c","v","b","n","m","⌫"),
+                listOf("?123",",","☺","Espacio",".","↵")
+            )
+        }
+
+        rows.forEachIndexed { index, keys ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
             }
-
-            keys.forEach { key ->
-                val button = Button(this).apply {
-                    text = key
-                    textSize = if (key == "Espacio") 13f else 18f
-                    setTextColor(if (key == "↵") Color.WHITE else Color.rgb(245, 245, 247))
-                    typeface = Typeface.DEFAULT_BOLD
-                    isAllCaps = false
-                    background = GradientDrawable().apply {
-                        cornerRadius = 14f
-                        setColor(
-                            if (key == "↵") Color.rgb(238, 119, 43)
-                            else Color.rgb(48, 50, 57)
-                        )
+            keys.forEach { raw ->
+                val key = if (!symbols && shifted && raw.length == 1 && raw[0].isLetter()) raw.uppercase(Locale.ROOT) else raw
+                val special = key in setOf("⇧", "⌫", "?123", "ABC", "☺", "↵", ",", ".", "'", "=", "<?>")
+                val weight = when (key) {
+                    "Espacio" -> 4.2f
+                    "↵" -> 1.35f
+                    "?123", "ABC", "⇧", "⌫" -> 1.35f
+                    "☺" -> 1.15f
+                    else -> 1f
+                }
+                val view = TextView(this).apply {
+                    text = if (key == "Espacio") "Español" else key
+                    textSize = when (key) {
+                        "Espacio" -> 12f
+                        "?123", "ABC" -> 12f
+                        else -> 18f
                     }
-                    layoutParams = LinearLayout.LayoutParams(
-                        0, 52, if (key == "Espacio") 3.5f else 1f
-                    ).apply { setMargins(2, 3, 2, 3) }
+                    gravity = Gravity.CENTER
+                    setTextColor(when (key) {
+                        "↵" -> Color.WHITE
+                        "⇧", "⌫", "?123", "ABC", "☺", "," , "." -> Color.rgb(255, 174, 126)
+                        else -> ink
+                    })
+                    typeface = if (special || key == "Espacio") Typeface.DEFAULT else Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    background = rounded(
+                        when (key) {
+                            "↵" -> accent
+                            "Espacio" -> keyAlt
+                            "⇧", "⌫", "?123", "ABC", "☺" -> Color.rgb(66, 54, 48)
+                            else -> keyColor
+                        }, 9
+                    )
+                    isClickable = true
+                    isFocusable = true
                     setOnClickListener { handleKey(key) }
-                }
-
-                if (key.length == 1 && key[0].isLetter()) {
-                    letterKeys.add(key to button)
-                    button.setOnTouchListener { _, event ->
-                        handleSwipeTouch(key, event)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(if (index == 3) 48 else 49), weight).apply {
+                        setMargins(dp(2), dp(3), dp(2), dp(3))
                     }
                 }
-                row.addView(button)
+                if (key.length == 1 && key[0].isLetter()) {
+                    letterKeys.add(key.lowercase(Locale.ROOT) to view)
+                    view.setOnTouchListener { _, event -> handleSwipeTouch(key.lowercase(Locale.ROOT), event) }
+                }
+                row.addView(view)
             }
-            keyboard.addView(row)
+            keyboardRoot.addView(row, LinearLayout.LayoutParams(-1, dp(if (index == 3) 54 else 55)))
         }
-        return keyboard
+    }
+
+    private fun addEmojiPanel() {
+        val emojis = listOf("😀","😂","🥹","😍","😎","😭","😊","😘","🔥","❤️","🙏","👍","👏","✨","💯","🤔","🙌","🎉","😅","🥰","💪","😴","🤝","😉")
+        emojis.chunked(6).forEach { group ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            group.forEach { emoji ->
+                val v = TextView(this).apply {
+                    text = emoji
+                    textSize = 25f
+                    gravity = Gravity.CENTER
+                    background = rounded(keyColor, 10)
+                    setOnClickListener { currentInputConnection?.commitText(emoji, 1) }
+                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) }
+                }
+                row.addView(v)
+            }
+            keyboardRoot.addView(row, LinearLayout.LayoutParams(-1, dp(54)))
+        }
+        val back = TextView(this).apply {
+            text = "ABC     Volver al teclado"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(accent)
+            background = rounded(panel, 10)
+            setOnClickListener { emojiMode = false; renderKeyboard() }
+        }
+        keyboardRoot.addView(back, LinearLayout.LayoutParams(-1, dp(43)).apply { topMargin = dp(4) })
+    }
+
+    private fun addTool(row: LinearLayout, symbol: String, description: String, action: () -> Unit) {
+        val item = TextView(this).apply {
+            text = symbol
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(if (symbol == "⇧") accent else muted)
+            contentDescription = description
+            background = rounded(panel, 10)
+            setOnClickListener { action() }
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { setMargins(dp(2), 0, dp(2), 0) }
+        }
+        row.addView(item)
+    }
+
+    private fun showSuggestions(words: List<String>) {
+        if (!::suggestionsRow.isInitialized) return
+        suggestionsRow.removeAllViews()
+        words.take(3).forEachIndexed { index, word ->
+            val item = TextView(this).apply {
+                text = word
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(if (index == 1) ink else muted)
+                setOnClickListener {
+                    if (word.isNotBlank()) {
+                        currentInputConnection?.commitText(word, 1)
+                        currentInputConnection?.commitText(" ", 1)
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
+            }
+            suggestionsRow.addView(item)
+        }
+    }
+
+    private fun pasteClipboard() {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val text = if (clipboard.hasPrimaryClip()) clipboard.primaryClip?.getItemAt(0)?.coerceToText(this) else null
+        if (!text.isNullOrBlank()) currentInputConnection?.commitText(text, 1)
     }
 
     private fun handleSwipeTouch(startKey: String, event: MotionEvent): Boolean {
@@ -121,17 +260,13 @@ class KeyOsInputMethodService : InputMethodService() {
                 isSwipe = false
                 return false
             }
-
             MotionEvent.ACTION_MOVE -> {
-                if (!isSwipe && hypot(event.rawX - swipeStartX, event.rawY - swipeStartY) > 18f * resources.displayMetrics.density) {
-                    isSwipe = true
-                }
+                if (!isSwipe && hypot(event.rawX - swipeStartX, event.rawY - swipeStartY) > dp(12).toFloat()) isSwipe = true
                 if (isSwipe) {
                     nearestLetter(event.rawX, event.rawY)?.let(::appendSwipeLetter)
                     return true
                 }
             }
-
             MotionEvent.ACTION_UP -> {
                 if (isSwipe) {
                     nearestLetter(event.rawX, event.rawY)?.let(::appendSwipeLetter)
@@ -142,36 +277,25 @@ class KeyOsInputMethodService : InputMethodService() {
                 }
                 isSwipe = false
             }
-
-            MotionEvent.ACTION_CANCEL -> {
-                isSwipe = false
-                swipePath.clear()
-            }
+            MotionEvent.ACTION_CANCEL -> { isSwipe = false; swipePath.clear() }
         }
         return false
     }
 
     private fun nearestLetter(x: Float, y: Float): String? {
         var nearest: String? = null
-        var bestDistance = Float.MAX_VALUE
-        letterKeys.forEach { (letter, button) ->
-            val location = IntArray(2)
-            button.getLocationOnScreen(location)
-            val centerX = location[0] + button.width / 2f
-            val centerY = location[1] + button.height / 2f
-            val distance = hypot(x - centerX, y - centerY)
-            if (distance < bestDistance) {
-                bestDistance = distance
-                nearest = letter
-            }
+        var best = Float.MAX_VALUE
+        letterKeys.forEach { (letter, view) ->
+            val p = IntArray(2)
+            view.getLocationOnScreen(p)
+            val distance = hypot(x - (p[0] + view.width / 2f), y - (p[1] + view.height / 2f))
+            if (distance < best) { best = distance; nearest = letter }
         }
         return nearest
     }
 
     private fun appendSwipeLetter(letter: String) {
-        if (swipePath.isEmpty() || swipePath.last().toString() != letter) {
-            swipePath.append(letter)
-        }
+        if (swipePath.isEmpty() || swipePath.last().toString() != letter) swipePath.append(letter)
     }
 
     private fun commitSwipedWord(word: String) {
@@ -179,17 +303,11 @@ class KeyOsInputMethodService : InputMethodService() {
         pendingSwipeWord = word
         val session = spellCheckerSession
         if (session == null) {
-            connection.commitText(word, 1)
-            connection.commitText(" ", 1)
-            pendingSwipeWord = ""
-            return
+            connection.commitText(word, 1); connection.commitText(" ", 1); pendingSwipeWord = ""; return
         }
-        try {
-            session.getSuggestions(arrayOf(TextInfo(word)), 5, true)
-        } catch (_: Exception) {
-            connection.commitText(word, 1)
-            connection.commitText(" ", 1)
-            pendingSwipeWord = ""
+        try { session.getSuggestions(arrayOf(TextInfo(word)), 5, true) }
+        catch (_: Exception) {
+            connection.commitText(word, 1); connection.commitText(" ", 1); pendingSwipeWord = ""
         }
     }
 
@@ -198,19 +316,25 @@ class KeyOsInputMethodService : InputMethodService() {
         when (key) {
             "⌫" -> connection.deleteSurroundingText(1, 0)
             "↵" -> {
-                val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
-                    ?: EditorInfo.IME_ACTION_NONE
-                if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
-                    connection.performEditorAction(action)
-                } else {
-                    connection.commitText("\n", 1)
-                }
+                val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
+                if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) connection.performEditorAction(action)
+                else connection.commitText("\n", 1)
             }
-            "⇧", "?123", "☺", "ES" -> Unit
+            "⇧" -> { shifted = !shifted; renderKeyboard() }
+            "?123" -> { symbols = true; renderKeyboard() }
+            "ABC" -> { symbols = false; renderKeyboard() }
+            "☺" -> { emojiMode = true; renderKeyboard() }
             "Espacio" -> connection.commitText(" ", 1)
             else -> connection.commitText(key, 1)
         }
     }
+
+    private fun rounded(color: Int, radiusDp: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radiusDp).toFloat()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
         spellCheckerSession?.close()
