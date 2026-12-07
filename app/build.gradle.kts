@@ -23,3 +23,7 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
+
+dependencies {
+    implementation("com.google.mlkit:digital-ink-recognition:19.0.0")
+}
